@@ -1,0 +1,13 @@
+# Generated database (rebuild with: python simulator/simulate.py)
+data/*.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
