@@ -37,6 +37,11 @@
   const oeeRows = toObjects(D.oeeColumns, D.oee).map(withShift);
   const downRows = toObjects(D.downtimeColumns, D.downtime).map(withShift);
   const eventRows = toObjects(D.eventColumns, D.events).map(withShift);
+  const lossRows = toObjects(D.lossColumns, D.loss).map(withShift);
+  // Parts per clock hour of a shift: key "shiftId|machineId|hour".
+  const hourCounts = new Map(toObjects(D.hourColumns, D.hours)
+    .map(h => [`${h.shiftId}|${h.machineId}|${h.hour}`, h]));
+  const idealCycle = id => machines[machineIndex.get(id)].idealCycleS;
 
   const STATES = {
     RUNNING:      { label: "Running",      color: "var(--run)" },
@@ -78,7 +83,33 @@
     { key: "5", label: "Last 5 days", days: 5 },
     { key: "all", label: `All ${dates.length} days`, days: dates.length },
   ];
-  const state = { period: "all", machine: "ALL", day: dates[dates.length - 1] };
+  // Browser storage is a convenience only: it can be missing or throw.
+  const store = {
+    get(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* ignore */ } },
+  };
+  const TARGETS = [0.60, 0.65, 0.70, 0.75, 0.80, 0.85];
+  const savedTarget = Number(store.get("targetOee"));
+  const state = {
+    period: "all", machine: "ALL", day: dates[dates.length - 1],
+    boardMachine: machines[0].id,
+    target: TARGETS.includes(savedTarget) ? savedTarget : 0.70,
+  };
+
+  // The view lives in the URL hash, so a link opens the same view:
+  // #period=5&machine=MIL-02&day=2026-11-18&board=LTH-01
+  function readHash() {
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (PERIODS.some(p => p.key === h.get("period"))) state.period = h.get("period");
+    const m = h.get("machine");
+    if (m === "ALL" || machineIndex.has(m)) state.machine = m;
+    if (dates.includes(h.get("day"))) state.day = h.get("day");
+    if (machineIndex.has(h.get("board"))) state.boardMachine = h.get("board");
+  }
+  function writeHash() {
+    const h = new URLSearchParams({ period: state.period, machine: state.machine, day: state.day, board: state.boardMachine });
+    try { history.replaceState(null, "", "#" + h.toString()); } catch (e) { /* ignore (e.g. sandboxed) */ }
+  }
 
   const periodDates = () => {
     const p = PERIODS.find(x => x.key === state.period);
@@ -104,6 +135,20 @@
     // as a 95 s milled part).
     t.quality = t.idealRunS ? t.idealGoodS / t.idealRunS : null;
     t.oee = t.plannedS ? t.idealGoodS / t.plannedS : null; // = A x P x Q
+    return t;
+  }
+
+  // Six-big-loss detail. Rejects become time at ideal speed, so that every
+  // loss is in seconds and the waterfall adds up to fully productive time.
+  function sumLoss(rows) {
+    const t = { breakdownS: 0, breakdowns: 0, waitingS: 0, shortStopS: 0, shortStops: 0,
+      startupRejects: 0, productionRejects: 0, startupS: 0, productionS: 0 };
+    for (const r of rows) {
+      for (const k of ["breakdownS", "breakdowns", "waitingS", "shortStopS", "shortStops",
+        "startupRejects", "productionRejects"]) t[k] += r[k];
+      t.startupS += idealCycle(r.machineId) * r.startupRejects;
+      t.productionS += idealCycle(r.machineId) * r.productionRejects;
+    }
     return t;
   }
 
@@ -168,6 +213,25 @@
 
     document.getElementById("prevDay").addEventListener("click", () => stepDay(-1));
     document.getElementById("nextDay").addEventListener("click", () => stepDay(1));
+
+    const bm = document.getElementById("boardMachine");
+    for (const m of machines) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = m.id;
+      b.dataset.id = m.id;
+      b.addEventListener("click", () => { state.boardMachine = m.id; renderBoard(); writeHash(); });
+      bm.appendChild(b);
+    }
+    const tg = document.getElementById("targetOee");
+    tg.innerHTML = TARGETS.map(v => `<option value="${v}">${Math.round(v * 100)}%</option>`).join("");
+    tg.value = String(state.target);
+    tg.addEventListener("change", () => {
+      state.target = Number(tg.value);
+      store.set("targetOee", tg.value);
+      renderBoard();
+    });
+    document.getElementById("csvBtn").addEventListener("click", downloadCsv);
   }
   function clampDay() {
     const ds = periodDates();
@@ -176,7 +240,7 @@
   function stepDay(dir) {
     const ds = periodDates();
     const i = ds.indexOf(state.day) + dir;
-    if (i >= 0 && i < ds.length) { state.day = ds[i]; renderTimeline(); }
+    if (i >= 0 && i < ds.length) { state.day = ds[i]; renderTimeline(); renderBoard(); writeHash(); }
   }
 
   // ---------------------------------------------------------------------
@@ -312,6 +376,443 @@
         : `background:${s.color}`;
       return `<span><i class="sw" style="${bg}"></i>${s.label}</span>`;
     }).join("") + `<span style="color:var(--muted)">Dashed line: shift change at 14:00</span>`;
+  }
+
+  // ---------------------------------------------------------------------
+  // Statistics for the early warnings
+  // ---------------------------------------------------------------------
+  // Log of the gamma function (Lanczos approximation, g = 7).
+  function lnGamma(z) {
+    const c = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313,
+      -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6,
+      1.5056327351493116e-7];
+    if (z < 0.5) return Math.log(Math.PI / Math.sin(Math.PI * z)) - lnGamma(1 - z);
+    z -= 1;
+    let x = c[0];
+    for (let i = 1; i < 9; i++) x += c[i] / (z + i);
+    const t = z + 7.5;
+    return 0.5 * Math.log(2 * Math.PI) + (z + 0.5) * Math.log(t) - t + Math.log(x);
+  }
+  // Continued fraction for the incomplete beta function (modified Lentz).
+  function betacf(a, b, x) {
+    const TINY = 1e-300;
+    const qab = a + b, qap = a + 1, qam = a - 1;
+    let c = 1, d = 1 - qab * x / qap;
+    if (Math.abs(d) < TINY) d = TINY;
+    d = 1 / d;
+    let h = d;
+    for (let m = 1; m <= 300; m++) {
+      const m2 = 2 * m;
+      let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+      d = 1 + aa * d; if (Math.abs(d) < TINY) d = TINY;
+      c = 1 + aa / c; if (Math.abs(c) < TINY) c = TINY;
+      d = 1 / d; h *= d * c;
+      aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+      d = 1 + aa * d; if (Math.abs(d) < TINY) d = TINY;
+      c = 1 + aa / c; if (Math.abs(c) < TINY) c = TINY;
+      d = 1 / d;
+      const del = d * c;
+      h *= del;
+      if (Math.abs(del - 1) < 3e-14) break;
+    }
+    return h;
+  }
+  // Regularized incomplete beta function I_x(a, b).
+  function ibeta(x, a, b) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    const bt = Math.exp(lnGamma(a + b) - lnGamma(a) - lnGamma(b) + a * Math.log(x) + b * Math.log(1 - x));
+    return x < (a + 1) / (a + b + 2) ? bt * betacf(a, b, x) / a : 1 - bt * betacf(b, a, 1 - x) / b;
+  }
+  // P(T >= t) for Student's t with df degrees of freedom (one-sided p-value).
+  function tUpper(t, df) {
+    if (t === Infinity) return 0;
+    if (t === -Infinity) return 1;
+    const tail = 0.5 * ibeta(df / (df + t * t), df / 2, 0.5);
+    return t >= 0 ? tail : 1 - tail;
+  }
+  // Least-squares line through (0, y0), (1, y1), ...; t is slope / its standard error.
+  function linFit(y) {
+    const n = y.length, xb = (n - 1) / 2, yb = y.reduce((s, v) => s + v, 0) / n;
+    let sxx = 0, sxy = 0;
+    y.forEach((v, i) => { sxx += (i - xb) ** 2; sxy += (i - xb) * (v - yb); });
+    const b = sxy / sxx, a = yb - b * xb;
+    const sse = y.reduce((s, v, i) => s + (v - a - b * i) ** 2, 0);
+    const se = Math.sqrt(sse / (n - 2) / sxx);
+    const t = se > 0 ? b / se : (b === 0 ? 0 : Math.sign(b) * Infinity);
+    return { a, b, t, df: n - 2, at: i => a + b * i };
+  }
+  // The date `k` weekdays after an ISO date (production days are weekdays).
+  function addWeekdays(iso, k) {
+    const d = new Date(iso + "T12:00:00");
+    while (k > 0) { d.setDate(d.getDate() + 1); if (d.getDay() % 6 !== 0) k--; }
+    return d.toISOString().slice(0, 10);
+  }
+
+  // ---------------------------------------------------------------------
+  // Early warnings: losses that are getting worse, and falling OEE
+  // ---------------------------------------------------------------------
+  const ALPHA = 0.05, MIN_RISE_MIN = 15, PROJECT_DAYS = 5;
+
+  function findWarnings() {
+    const n = dates.length;
+    const ms = scopeMachines();
+    if (n < 6) return { n, tested: 0, rising: [], falling: [] };
+    const dayIdx = new Map(dates.map((d, i) => [d, i]));
+
+    // Daily downtime minutes for every machine and stop reason (all days).
+    const series = new Map();
+    for (const r of downRows) {
+      if (!ms.some(m => m.id === r.machineId)) continue;
+      const k = r.machineId + "|" + r.reasonCode;
+      if (!series.has(k)) series.set(k, { machineId: r.machineId, reasonCode: r.reasonCode, y: new Array(n).fill(0) });
+      series.get(k).y[dayIdx.get(r.date)] += r.downS / 60;
+    }
+    const tested = series.size;
+    const rising = [];
+    for (const s of series.values()) {
+      const fit = linFit(s.y);
+      const p = tUpper(fit.t, fit.df);
+      // Bonferroni: the chance of any false alarm across all pairs stays under ALPHA.
+      if (fit.b > 0 && p < ALPHA / tested && fit.b * (n - 1) >= MIN_RISE_MIN) {
+        const all = sumOee(oeeRows.filter(r => r.machineId === s.machineId));
+        const first = s.y.slice(0, 3).reduce((a, v) => a + v, 0) / 3;
+        const last = s.y.slice(-3).reduce((a, v) => a + v, 0) / 3;
+        const extraS = s.y.reduce((a, v) => a + Math.max(0, v - first), 0) * 60;
+        rising.push(Object.assign(s, { fit, p, first, last, extraS,
+          lostParts: all.runS ? extraS * all.goodCount / all.runS : 0,
+          projMin: Math.max(0, fit.at(n - 1 + PROJECT_DAYS)),
+          projDate: addWeekdays(dates[n - 1], PROJECT_DAYS) }));
+      }
+    }
+    rising.sort((a, b) => b.fit.t - a.fit.t);
+
+    const falling = [];
+    for (const m of ms) {
+      const y = dates.map(d => sumOee(oeeRows.filter(r => r.machineId === m.id && r.date === d)).oee);
+      if (y.some(v => v == null)) continue;
+      const fit = linFit(y);
+      const p = tUpper(-fit.t, fit.df);
+      if (fit.b < 0 && p < ALPHA / ms.length) {
+        falling.push({ machineId: m.id, y, fit, p,
+          first: (y[0] + y[1] + y[2]) / 3, last: (y[n - 3] + y[n - 2] + y[n - 1]) / 3 });
+      }
+    }
+    return { n, tested, rising, falling };
+  }
+
+  // Small column chart of daily values with the fitted trend line.
+  function sparkColumns(host, y, fit, color, fmt) {
+    const W = 180, H = 44, n = y.length, gap = 2;
+    const max = Math.max(...y, fit ? fit.at(n - 1) : 0) || 1;
+    const bw = (W - gap * (n - 1)) / n;
+    const svg = el("svg", { width: W, height: H, role: "img", "aria-label": "Daily values with trend line" }, host);
+    y.forEach((v, i) => {
+      const h = Math.max(1, v / max * (H - 2));
+      const r = el("rect", { x: i * (bw + gap), y: H - h, width: bw, height: h, rx: 1.5, fill: color }, svg);
+      const hit = el("rect", { x: i * (bw + gap), y: 0, width: bw + gap, height: H, fill: "transparent" }, svg);
+      hit.addEventListener("pointerenter", ev => { r.setAttribute("opacity", 0.75);
+        showTip(`<div class="t">${dayName(dates[i])}</div><div>${fmt(v)}</div>`, ev); });
+      hit.addEventListener("pointermove", moveTip);
+      hit.addEventListener("pointerleave", () => { r.removeAttribute("opacity"); hideTip(); });
+    });
+    if (fit) {
+      const cx = i => i * (bw + gap) + bw / 2, cy = v => H - Math.max(0, v) / max * (H - 2);
+      el("line", { x1: cx(0), y1: cy(fit.at(0)), x2: cx(n - 1), y2: cy(fit.at(n - 1)),
+        stroke: "var(--ink)", "stroke-width": 1.5, "stroke-dasharray": "4 3", "pointer-events": "none" }, svg);
+    }
+  }
+
+  // Small line chart for a ratio (OEE): the y-range fits the data, so a
+  // 10-point drop is visible. Columns would need a zero baseline and hide it.
+  function sparkLine(host, y, fit, color, fmt) {
+    const W = 180, H = 44, n = y.length, pad = 4;
+    const vals = y.concat([fit.at(0), fit.at(n - 1)]);
+    const lo = Math.min(...vals), hi = Math.max(...vals);
+    const span = hi - lo || 0.01;
+    const cx = i => pad + i / (n - 1) * (W - 2 * pad);
+    const cy = v => pad + (1 - (v - lo) / span) * (H - 2 * pad);
+    const svg = el("svg", { width: W, height: H, role: "img", "aria-label": "Daily values with trend line" }, host);
+    el("line", { x1: cx(0), y1: cy(fit.at(0)), x2: cx(n - 1), y2: cy(fit.at(n - 1)),
+      stroke: "var(--ink)", "stroke-width": 1.5, "stroke-dasharray": "4 3" }, svg);
+    el("polyline", { points: y.map((v, i) => `${cx(i)},${cy(v)}`).join(" "), fill: "none", stroke: color,
+      "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, svg);
+    const dot = el("circle", { r: 4, fill: color, stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" }, svg);
+    const hit = el("rect", { x: 0, y: 0, width: W, height: H, fill: "transparent" }, svg);
+    hit.addEventListener("pointermove", ev => {
+      const box = svg.getBoundingClientRect();
+      const i = Math.max(0, Math.min(n - 1, Math.round((ev.clientX - box.left - pad) / (W - 2 * pad) * (n - 1))));
+      dot.setAttribute("cx", cx(i)); dot.setAttribute("cy", cy(y[i])); dot.setAttribute("visibility", "visible");
+      showTip(`<div class="t">${dayName(dates[i])}</div><div>${fmt(y[i])}</div>`, ev);
+    });
+    hit.addEventListener("pointerleave", () => { dot.setAttribute("visibility", "hidden"); hideTip(); });
+  }
+
+  function renderWarnings() {
+    const host = document.getElementById("warnings");
+    host.innerHTML = "";
+    const w = findWarnings();
+    const pTxt = p => p < 0.001 ? "p < 0.001" : "p = " + p.toFixed(3);
+    document.getElementById("warnNote").textContent = w.tested
+      ? `Checks all ${w.n} days, whatever the period filter. A loss is flagged when its daily downtime rises by ` +
+        `${MIN_RISE_MIN} min/day or more and the rise is too steady to be chance: a straight-line trend, ` +
+        `one-sided p below ${ALPHA} ÷ ${w.tested} (the machine–reason pairs tested).`
+      : "Needs at least 6 days of data.";
+    if (!w.rising.length && !w.falling.length) {
+      host.innerHTML = `<p class="ok"><span aria-hidden="true">✓</span> No loss is rising faster than chance explains, and no machine's OEE is falling.</p>`;
+      return;
+    }
+    for (const r of w.rising) {
+      const m = machines[machineIndex.get(r.machineId)];
+      const reason = D.reasons[r.reasonCode].text;
+      const card = document.createElement("div");
+      card.className = "warn";
+      card.innerHTML = `
+        <div class="warn-text">
+          <div class="warn-title"><span class="badge"><span aria-hidden="true">▲</span> Rising</span>
+            ${esc(reason)} on ${m.id} ${esc(m.name)}</div>
+          <p>From <strong>${mins(r.first * 60)}/day</strong> in the first 3 days to <strong>${mins(r.last * 60)}/day</strong> in the last 3,
+            about +${mins(r.fit.b * 60)} each production day.</p>
+          <p>Cost so far: <strong>${hrs(r.extraS)}</strong> more downtime than at the start, about
+            <strong>${fmtInt(Math.round(r.lostParts))} good parts</strong> at this machine's normal output rate.</p>
+          <p>If the trend continues: about <strong>${hrs(r.projMin * 60)}/day by ${shortDay(r.projDate)}</strong> (straight-line projection).</p>
+          <p class="stat">Trend test: t = ${r.fit.t.toFixed(1)}, ${pTxt(r.p)}.</p>
+        </div>
+        <div class="warn-chart"><div class="lab">Minutes per day</div></div>`;
+      sparkColumns(card.querySelector(".warn-chart"), r.y, r.fit, "var(--fault)", v => mins(v * 60) + " of " + esc(reason));
+      host.appendChild(card);
+    }
+    for (const f of w.falling) {
+      const m = machines[machineIndex.get(f.machineId)];
+      const cause = w.rising.find(r => r.machineId === f.machineId);
+      const card = document.createElement("div");
+      card.className = "warn";
+      card.innerHTML = `
+        <div class="warn-text">
+          <div class="warn-title"><span class="badge"><span aria-hidden="true">▼</span> Falling</span>
+            OEE on ${m.id} ${esc(m.name)}</div>
+          <p>From <strong>${pct(f.first)}</strong> in the first 3 days to <strong>${pct(f.last)}</strong> in the last 3,
+            about ${(f.fit.b * 100).toFixed(1).replace("-", "−")} points each production day.
+            ${cause ? `The rising ${esc(D.reasons[cause.reasonCode].text.toLowerCase())} above is the likely cause.` : ""}</p>
+          <p class="stat">Trend test: t = ${f.fit.t.toFixed(1).replace("-", "−")}, ${pTxt(f.p)} (threshold ${ALPHA} ÷ ${scopeMachines().length} machines).</p>
+        </div>
+        <div class="warn-chart"><div class="lab">OEE per day</div></div>`;
+      sparkLine(card.querySelector(".warn-chart"), f.y, f.fit, machineColor(f.machineId), v => "OEE " + pct(v));
+      host.appendChild(card);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Reliability: MTBF and MTTR per machine and fault
+  // ---------------------------------------------------------------------
+  const dur = s => s < 600 ? (s / 60).toFixed(1) + " min" : s < 3600 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h";
+
+  function renderReliability() {
+    const ds = periodDates();
+    const faults = downRows.filter(inScope).filter(r => D.reasons[r.reasonCode].category === "FAULT");
+    const muted = s => `<span style="color:var(--muted)">${s}</span>`;
+    let body = "";
+    const sparks = [];
+    for (const m of scopeMachines()) {
+      const runS = sumOee(oeeRows.filter(inScope).filter(r => r.machineId === m.id)).runS;
+      const by = new Map();
+      for (const r of faults.filter(f => f.machineId === m.id)) {
+        const v = by.get(r.reasonCode) || { stops: 0, downS: 0, byDate: {} };
+        v.stops += r.stops; v.downS += r.downS;
+        v.byDate[r.date] = (v.byDate[r.date] || 0) + r.downS;
+        by.set(r.reasonCode, v);
+      }
+      const stops = [...by.values()].reduce((s, v) => s + v.stops, 0);
+      const downS = [...by.values()].reduce((s, v) => s + v.downS, 0);
+      body += `<tr class="total"><td><span class="mdot" style="background:${machineColor(m.id)}"></span>${m.id} ${esc(m.name)}, all faults</td>
+        <td>${fmtInt(stops)}</td><td>${hrs(downS)}</td><td>${stops ? dur(downS / stops) : "–"}</td>
+        <td>${stops ? dur(runS / stops) : "–"}</td><td></td></tr>`;
+      for (const [code, v] of [...by.entries()].sort((a, b) => b[1].downS - a[1].downS)) {
+        const id = `spark-${m.id}-${code}`;
+        body += `<tr><td style="padding-left:28px">${esc(D.reasons[code].text)}</td><td>${fmtInt(v.stops)}</td>
+          <td>${hrs(v.downS)}</td><td>${dur(v.downS / v.stops)}</td><td>${dur(runS / v.stops)}</td>
+          <td id="${id}">${ds.length < 2 ? muted("–") : ""}</td></tr>`;
+        if (ds.length >= 2) sparks.push({ id, y: ds.map(d => (v.byDate[d] || 0) / 60), reason: D.reasons[code].text });
+      }
+    }
+    document.getElementById("relTable").innerHTML = `
+      <thead><tr><th>Machine and fault</th><th>Stops</th><th>Downtime</th>
+      <th title="Mean time to repair: average length of one stop">MTTR</th>
+      <th title="Mean time between failures: run time divided by the number of stops">MTBF</th>
+      <th>Minutes per day</th></tr></thead><tbody>${body}</tbody>`;
+    for (const s of sparks) {
+      const cell = document.getElementById(s.id);
+      const W = 120, H = 22, n = s.y.length, gap = 1;
+      const max = Math.max(...s.y) || 1, bw = (W - gap * (n - 1)) / n;
+      const svg = el("svg", { width: W, height: H, role: "img", "aria-label": `Daily minutes of ${s.reason}` }, cell);
+      s.y.forEach((v, i) => {
+        const h = Math.max(1, v / max * H);
+        const r = el("rect", { x: i * (bw + gap), y: H - h, width: bw, height: h, fill: "var(--fault)" }, svg);
+        const hit = el("rect", { x: i * (bw + gap), y: 0, width: bw + gap, height: H, fill: "transparent" }, svg);
+        hit.addEventListener("pointerenter", ev => { r.setAttribute("opacity", 0.75);
+          showTip(`<div class="t">${dayName(ds[i])}</div><div>${mins(v * 60)} of ${esc(s.reason)}</div>`, ev); });
+        hit.addEventListener("pointermove", moveTip);
+        hit.addEventListener("pointerleave", () => { r.removeAttribute("opacity"); hideTip(); });
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Loss waterfall (six big losses)
+  // ---------------------------------------------------------------------
+  function renderWaterfall() {
+    const host = document.getElementById("waterfall");
+    host.innerHTML = "";
+    const t = sumOee(oeeRows.filter(inScope));
+    const L = sumLoss(lossRows.filter(inScope));
+    if (!t.plannedS) { host.textContent = "No production in this selection."; return; }
+    const changeovers = downRows.filter(inScope).filter(r => r.reasonCode === "CHANGEOVER")
+      .reduce((n, r) => n + r.stops, 0);
+    // Parts only make sense for one machine (a carton is not a milled part).
+    const oneM = state.machine === "ALL" ? null : state.machine;
+    const partsNote = s => oneM
+      ? `<div class="r"><span>Equal to</span><span>${fmtInt(Math.round(s / idealCycle(oneM)))} parts at ideal speed</span></div>`
+      : "";
+
+    const rows = [
+      { total: true, label: "Planned production time", v: t.plannedS,
+        def: "Shift time minus planned breaks." },
+      { label: "Changeovers", v: t.setupS, count: changeovers, unit: "changeovers",
+        def: "Setup between jobs." },
+      { label: "Breakdowns", v: L.breakdownS, count: L.breakdowns, unit: "stops",
+        def: "Machine faults of 5 minutes or longer." },
+      { label: "Waiting", v: L.waitingS,
+        def: "Idle 5 minutes or longer: material starved, downstream blocked, or no operator." },
+      { label: "Short stops", v: L.shortStopS, count: L.shortStops, unit: "stops",
+        def: "Faults and idle under 5 minutes. Counted in availability here; some plants count them in performance." },
+      { total: true, label: "Run time", v: t.runS, ratio: ["Availability", t.availability],
+        def: "Time the machine was making parts." },
+      { label: "Speed loss", v: t.runS - t.idealRunS,
+        def: "Run time minus the ideal time of the parts made: slow cycles, and cycles cut off by a stop." },
+      { total: true, label: "Net run time", v: t.idealRunS, ratio: ["Performance", t.performance],
+        def: "All parts made, at ideal cycle time." },
+      { label: "Startup rejects", v: L.startupS, count: L.startupRejects, unit: "parts",
+        def: "Rejects among the first 15 parts after a changeover, at ideal cycle time." },
+      { label: "Production rejects", v: L.productionS, count: L.productionRejects, unit: "parts",
+        def: "All other rejects, at ideal cycle time." },
+      { total: true, label: "Fully productive time", v: t.idealGoodS, ratio: ["OEE", t.oee],
+        def: "Good parts at ideal cycle time. Divided by planned production time, this is OEE." },
+    ];
+
+    const W = host.clientWidth || 800;
+    const narrow = W < 560;
+    const labelW = narrow ? 0 : 180, valueW = narrow ? 0 : 180;
+    const barH = 16, rowH = narrow ? 42 : 28, labelH = narrow ? 18 : 0, top = 2;
+    const H = top + rows.length * rowH;
+    const plotW = Math.max(60, W - labelW - valueW - 8);
+    const x = s => labelW + (s / t.plannedS) * plotW;
+    const svg = el("svg", { width: W, height: H, role: "img",
+      "aria-label": "OEE loss waterfall from planned production time to fully productive time" }, host);
+    // Baseline only on wide screens: on narrow ones the labels sit above the bars at x = 0.
+    if (!narrow) el("line", { x1: labelW, x2: labelW, y1: 0, y2: H, stroke: "var(--axis)", "stroke-width": 1 }, svg);
+
+    let left = t.plannedS;   // time left after the losses so far
+    rows.forEach((r, i) => {
+      const y = top + i * rowH + labelH;
+      const v = Math.max(0, r.v);
+      let x0, x1;
+      if (r.total) { x0 = x(0); x1 = x(v); left = r.v; }
+      else { x0 = x(left - v); x1 = x(left); left -= r.v; }
+      const bar = el("rect", { x: x0, y, width: Math.max(1, x1 - x0), height: barH, rx: 2,
+        fill: r.total ? "var(--wf-total)" : "var(--wf-loss)" }, svg);
+
+      const share = (r.v / t.plannedS * 100).toFixed(1) + "%";
+      const valueStr = r.total
+        ? hrs(r.v) + (r.ratio ? `  ·  ${r.ratio[0]} ${pct(r.ratio[1])}` : "")
+        : `−${hrs(r.v)}  ·  ${share}`;
+      const ink = { class: r.total ? "lab-ink" : "lab-2", "font-weight": r.total ? 600 : 400 };
+      const ty = narrow ? y - 5 : y + barH / 2 + 4;
+      text(svg, narrow || r.total ? 0 : 12, ty, r.label, ink);
+      text(svg, W, ty, valueStr, Object.assign({}, ink, { "text-anchor": "end" }));
+
+      const hit = el("rect", { x: 0, y: top + i * rowH, width: W, height: rowH, fill: "transparent" }, svg);
+      const html = `<div class="t">${esc(r.label)}</div><div>${esc(r.def)}</div>
+        <div class="r"><span>Time</span><span>${hrs(r.v)}</span></div>
+        <div class="r"><span>Share of planned time</span><span>${share}</span></div>` +
+        (r.count != null ? `<div class="r"><span>Count</span><span>${fmtInt(r.count)} ${r.unit}</span></div>` : "") +
+        (r.ratio ? `<div class="r"><span>${r.ratio[0]}</span><span>${pct(r.ratio[1])}</span></div>` : "") +
+        (r.total ? "" : partsNote(r.v));
+      hit.addEventListener("pointerenter", ev => { bar.setAttribute("opacity", 0.8); showTip(html, ev); });
+      hit.addEventListener("pointermove", moveTip);
+      hit.addEventListener("pointerleave", () => { bar.removeAttribute("opacity"); hideTip(); });
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // Hour-by-hour board (target vs actual, one machine, one day)
+  // ---------------------------------------------------------------------
+  // Seconds of [a, b) that fall inside [lo, hi).
+  const overlap = (a, b, lo, hi) => Math.max(0, Math.min(b, hi) - Math.max(a, lo));
+
+  // Rows of the board for one shift: planned time, target, actual, main loss.
+  function boardHours(shift, mId, target) {
+    const evs = eventRows.filter(e => e.shiftId === shift.id && e.machineId === mId);
+    const shiftLenS = (Date.parse(shift.end.replace(" ", "T")) - Date.parse(shift.start.replace(" ", "T"))) / 1000;
+    const out = [];
+    for (let lo = 0, h = 0; lo < shiftLenS; lo += 3600, h++) {
+      const hi = Math.min(lo + 3600, shiftLenS);
+      let plannedS = hi - lo;
+      const lossBy = new Map();
+      for (const e of evs) {
+        const o = overlap(e.startS, e.endS, lo, hi);
+        if (!o) continue;
+        if (e.state === "PLANNED_DOWN") plannedS -= o;
+        else if (e.state !== "RUNNING") lossBy.set(e.reasonCode, (lossBy.get(e.reasonCode) || 0) + o);
+      }
+      const hc = hourCounts.get(`${shift.id}|${mId}|${h}`);
+      out.push({
+        lo, hi, plannedS,
+        target: Math.round(plannedS * target / idealCycle(mId)),
+        actual: hc ? hc.goodCount : 0,
+        losses: [...lossBy.entries()].sort((a, b) => b[1] - a[1]),
+      });
+    }
+    return out;
+  }
+
+  function renderBoard() {
+    const mId = state.machine === "ALL" ? state.boardMachine : state.machine;
+    const m = machines[machineIndex.get(mId)];
+    const bm = document.getElementById("boardMachine");
+    bm.hidden = state.machine !== "ALL";
+    bm.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.id === mId)));
+
+    document.getElementById("boardNote").innerHTML =
+      `<strong>${m.id} ${esc(m.name)}, ${dayName(state.day)}.</strong> Target = planned minutes × ` +
+      `${Math.round(state.target * 100)}% target OEE ÷ ${m.idealCycleS} s ideal cycle. ` +
+      `Breaks lower the target; stops and changeovers do not. Actual = good parts finished in the hour.`;
+
+    const sign = n => (n > 0 ? "+" : n < 0 ? "−" : "") + fmtInt(Math.abs(n));
+    const cls = n => n < 0 ? "neg" : n > 0 ? "pos" : "";
+    const muted = s => `<span style="color:var(--muted)">${s}</span>`;
+    let body = "";
+    for (const s of D.shifts.filter(x => x.date === state.day)) {
+      const off = s.name === "B" ? SHIFT_LEN_S : 0;
+      let cumT = 0, cumA = 0;
+      for (const r of boardHours(s, mId, state.target)) {
+        cumT += r.target; cumA += r.actual;
+        const [code, lostS] = r.losses[0] || [];
+        const lossTxt = code
+          ? `${esc(D.reasons[code].text)} ${muted(mins(lostS))}` + (r.losses.length > 1 ? " " + muted(`+${r.losses.length - 1} more`) : "")
+          : "–";
+        body += `<tr><td>${clock(r.lo + off)}–${clock(r.hi + off)}</td><td>${Math.round(r.plannedS / 60)}</td>
+          <td>${fmtInt(r.target)}</td><td>${fmtInt(r.actual)}</td><td class="${cls(r.actual - r.target)}">${sign(r.actual - r.target)}</td>
+          <td>${fmtInt(cumT)}</td><td>${fmtInt(cumA)}</td><td class="${cls(cumA - cumT)}">${sign(cumA - cumT)}</td>
+          <td class="loss-cell">${lossTxt}</td></tr>`;
+      }
+      body += `<tr class="total"><td>Shift ${s.name}</td><td></td><td>${fmtInt(cumT)}</td><td>${fmtInt(cumA)}</td>
+        <td class="${cls(cumA - cumT)}">${sign(cumA - cumT)}</td><td></td><td></td><td></td>
+        <td>${cumT ? Math.round(cumA / cumT * 100) + "% of target" : "–"}</td></tr>`;
+    }
+    document.getElementById("boardTable").innerHTML = `
+      <thead><tr><th>Hour</th><th>Planned min</th><th>Target</th><th>Actual</th><th>+/−</th>
+      <th>Cum. target</th><th>Cum. actual</th><th>Cum. +/−</th><th>Main loss in the hour</th></tr></thead>
+      <tbody>${body}</tbody>`;
   }
 
   // ---------------------------------------------------------------------
@@ -498,7 +999,9 @@
   // ---------------------------------------------------------------------
   // Shift table
   // ---------------------------------------------------------------------
-  function renderTable() {
+  // One object per machine and shift in the selection, newest first.
+  // The table and the CSV download both use it, so they always agree.
+  function shiftResults() {
     const rows = oeeRows.filter(inScope).slice().sort((a, b) =>
       b.date.localeCompare(a.date) || b.shift.localeCompare(a.shift) || a.machineId.localeCompare(b.machineId));
     const topLoss = new Map();
@@ -507,9 +1010,43 @@
       const cur = topLoss.get(k);
       if (!cur || d.downS > cur.downS) topLoss.set(k, d);
     }
-    const body = rows.map(r => {
-      const t = sumOee([r]);
-      const tl = topLoss.get(r.shiftId + "|" + r.machineId);
+    const lossBy = new Map(lossRows.map(l => [l.shiftId + "|" + l.machineId, l]));
+    return rows.map(r => {
+      const k = r.shiftId + "|" + r.machineId;
+      return { row: r, t: sumOee([r]), loss: lossBy.get(k), top: topLoss.get(k) };
+    });
+  }
+
+  function downloadCsv() {
+    const q = v => /[",\r\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+    const ratio = v => v == null ? "" : v.toFixed(4);
+    const minutes = s => (s / 60).toFixed(1);
+    const head = ["date", "shift", "machine", "planned_min", "run_min", "changeover_min", "breakdown_min",
+      "waiting_min", "short_stop_min", "availability", "performance", "quality", "oee", "total_parts",
+      "good_parts", "startup_rejects", "production_rejects", "top_loss", "top_loss_min"];
+    const lines = [head.join(",")];
+    for (const { row: r, t, loss: l, top } of shiftResults()) {
+      lines.push([r.date, r.shift, r.machineId, minutes(r.plannedS), minutes(r.runS), minutes(r.setupS),
+        minutes(l.breakdownS), minutes(l.waitingS), minutes(l.shortStopS),
+        ratio(t.availability), ratio(t.performance), ratio(t.quality), ratio(t.oee),
+        r.totalCount, r.goodCount, l.startupRejects, l.productionRejects,
+        top ? D.reasons[top.reasonCode].text : "", top ? minutes(top.downS) : ""].map(q).join(","));
+    }
+    const ds = periodDates();
+    const name = `shift-results_${ds[0]}_to_${ds[ds.length - 1]}` +
+      (state.machine === "ALL" ? "" : "_" + state.machine) + ".csv";
+    const url = URL.createObjectURL(new Blob([lines.join("\r\n") + "\r\n"], { type: "text/csv" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function renderTable() {
+    const body = shiftResults().map(({ row: r, t, top: tl }) => {
       return `<tr>
         <td>${dayName(r.date)}</td><td>${r.shift}</td>
         <td><span class="mdot" style="background:${machineColor(r.machineId)}"></span>${r.machineId}</td>
@@ -545,17 +1082,26 @@
   function render() {
     document.querySelectorAll("#period button").forEach(b =>
       b.setAttribute("aria-pressed", String(b.dataset.key === state.period)));
+    document.getElementById("machine").value = state.machine;
+    writeHash();
     const ds = periodDates();
     document.getElementById("subtitle").innerHTML =
       `Demo plant with simulated data. <strong>${shortDay(ds[0])}${ds.length > 1 ? " to " + shortDay(ds[ds.length - 1]) : ""}</strong>, two 8-hour shifts per day.`;
     renderEquation();
+    renderWarnings();
+    renderWaterfall();
     renderTimeline();
+    renderBoard();
     renderTrend();
     renderPareto();
+    renderReliability();
     renderTable();
   }
 
+  readHash();
+  clampDay();
   buildFilters();
+  window.addEventListener("hashchange", () => { readHash(); clampDay(); render(); });
   renderStateLegend();
   syncThemeBtn();
   document.getElementById("generated").textContent = `Data up to ${D.generated}.`;
@@ -568,6 +1114,6 @@
     if (w === lastW) return;
     lastW = w;
     clearTimeout(timer);
-    timer = setTimeout(() => { renderTimeline(); renderTrend(); renderPareto(); }, 80);
+    timer = setTimeout(() => { renderWaterfall(); renderTimeline(); renderTrend(); renderPareto(); }, 80);
   }).observe(document.querySelector(".wrap"));
 })();

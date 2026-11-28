@@ -74,6 +74,20 @@ def main() -> None:
             FROM v_downtime_shift
             ORDER BY shift_id, machine_id, reason_code
         """),
+        "lossColumns": ["shiftId", "machineId", "breakdownS", "breakdowns", "waitingS",
+                        "shortStopS", "shortStops", "startupRejects", "productionRejects"],
+        "loss": rows(con, """
+            SELECT shift_id, machine_id, breakdown_s, breakdown_count, waiting_s,
+                   short_stop_s, short_stop_count, startup_rejects, production_rejects
+            FROM v_loss_shift
+            ORDER BY shift_id, machine_id
+        """),
+        "hourColumns": ["shiftId", "machineId", "hour", "totalCount", "goodCount"],
+        "hours": rows(con, """
+            SELECT shift_id, machine_id, hour_index, total_count, good_count
+            FROM v_count_hour
+            ORDER BY shift_id, machine_id, hour_index
+        """),
         # State timeline: times as seconds after shift start, to keep it compact.
         "eventColumns": ["shiftId", "machineId", "state", "reasonCode", "startS", "endS"],
         "events": rows(con, """

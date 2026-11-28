@@ -6,6 +6,8 @@
 
 PRAGMA foreign_keys = ON;
 
+DROP VIEW  IF EXISTS v_count_hour;
+DROP VIEW  IF EXISTS v_loss_shift;
 DROP VIEW  IF EXISTS v_downtime_shift;
 DROP VIEW  IF EXISTS v_oee_shift;
 DROP VIEW  IF EXISTS v_state_seconds_shift;
