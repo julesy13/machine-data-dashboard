@@ -558,7 +558,7 @@
   buildFilters();
   renderStateLegend();
   syncThemeBtn();
-  document.getElementById("generated").textContent = `Data generated ${D.generated}.`;
+  document.getElementById("generated").textContent = `Data up to ${D.generated}.`;
   render();
 
   // Redraw charts when their width changes.
