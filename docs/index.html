@@ -30,6 +30,9 @@
     --planned-ink: #c3c2b7;
     --good-text: #006300;
     --bad-text: #b42f2f;
+    /* Loss waterfall: time left (neutral) and time lost (red pole) */
+    --wf-total: #898781;
+    --wf-loss: #e34948;
   }
   @media (prefers-color-scheme: dark) {
     :root:where(:not([data-theme="light"])) {
@@ -51,6 +54,7 @@
       --planned-ink: #52514e;
       --good-text: #0ca30c;
       --bad-text: #e66767;
+      --wf-loss: #e66767;
     }
   }
   :root[data-theme="dark"] {
@@ -72,6 +76,7 @@
     --planned-ink: #52514e;
     --good-text: #0ca30c;
     --bad-text: #e66767;
+    --wf-loss: #e66767;
   }
 
   * { box-sizing: border-box; }
@@ -202,10 +207,65 @@
   tbody tr:hover { background: var(--hover); }
   td .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
 
+  /* Hour-by-hour board */
+  .board-table th, .board-table td { text-align: right; }
+  .board-table th:first-child, .board-table td:first-child,
+  .board-table th:last-child, .board-table td:last-child { text-align: left; }
+  .board-table tr.total td { font-weight: 600; background: var(--hover); }
+  .board-table .loss-cell { color: var(--ink-2); }
+  .pos { color: var(--good-text); }
+  .neg { color: var(--bad-text); }
+  .controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .controls .lab { color: var(--ink-2); margin-right: 6px; }
+  /* Phones: keep hour, target, actual, +/- and the main loss in view. */
+  @media (max-width: 640px) {
+    .board-table th:nth-child(2), .board-table td:nth-child(2),
+    .board-table th:nth-child(6), .board-table td:nth-child(6),
+    .board-table th:nth-child(7), .board-table td:nth-child(7) { display: none; }
+  }
+  [hidden] { display: none !important; }
+
+  /* Early warnings */
+  .warn {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 24px;
+    padding: 14px 0; border-top: 1px solid var(--grid);
+  }
+  .warn:first-child { border-top: 0; padding-top: 4px; }
+  .warn-text { flex: 1 1 420px; min-width: 0; }
+  .warn-text p { margin: 4px 0 0; color: var(--ink-2); max-width: 80ch; }
+  .warn-text strong { color: var(--ink); font-weight: 600; }
+  .warn-text p.stat { color: var(--muted); font-size: 13px; }
+  .warn-title { font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600;
+    color: var(--bad-text); border: 1px solid currentColor; border-radius: 999px; padding: 0 8px;
+  }
+  .warn-chart { flex: 0 0 auto; }
+  .warn-chart .lab { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  p.ok { margin: 4px 0 0; color: var(--ink-2); }
+  p.ok span { color: var(--good-text); font-weight: 700; margin-right: 4px; }
+
+  /* Reliability table */
+  .rel-table th, .rel-table td { text-align: right; }
+  .rel-table th:first-child, .rel-table td:first-child,
+  .rel-table th:last-child, .rel-table td:last-child { text-align: left; }
+  .rel-table tr.total td { font-weight: 600; background: var(--hover); }
+  .rel-table td svg { display: inline-block; vertical-align: middle; }
+
   footer { color: var(--muted); font-size: 13px; margin-top: 28px; }
   footer a { color: var(--ink-2); }
 
   @media (prefers-reduced-motion: reduce) { #tip { transition: none; } }
+
+  /* Printing gives a paper shift report: the current view, all rows, no buttons. */
+  @media print {
+    body { background: #fff; font-size: 12px; }
+    .wrap { max-width: none; padding: 0; }
+    #themeBtn, #csvBtn, .daynav button, #tip { display: none !important; }
+    .panel, .equation, .warn, tr { break-inside: avoid; }
+    .table-wrap { max-height: none; overflow: visible; }
+    thead th { position: static; }
+  }
 </style>
 </head>
 <body>
@@ -234,6 +294,19 @@
     <p class="insight" id="insight"></p>
   </section>
 
+  <section class="panel" aria-labelledby="warnTitle">
+    <h2 id="warnTitle">Early warnings</h2>
+    <p class="note" id="warnNote"></p>
+    <div id="warnings"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="lossTitle">
+    <h2 id="lossTitle">Where OEE was lost</h2>
+    <p class="note">From planned production time, each loss in turn, down to fully productive time: good parts at ideal speed. Follows the six big losses of OEE.</p>
+    <div class="legend"><span><i class="sw" style="background:var(--wf-total)"></i>Time left</span><span><i class="sw" style="background:var(--wf-loss)"></i>Time lost</span></div>
+    <div id="waterfall"></div>
+  </section>
+
   <section class="panel" aria-labelledby="tlTitle">
     <div class="panel-head">
       <h2 id="tlTitle">Machine states by hour</h2>
@@ -245,6 +318,18 @@
     </div>
     <div class="legend" id="stateLegend"></div>
     <div id="timeline"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="boardTitle">
+    <div class="panel-head">
+      <h2 id="boardTitle">Hour by hour</h2>
+      <div class="controls">
+        <span class="seg" id="boardMachine" role="group" aria-label="Machine for the hour-by-hour board"></span>
+        <span><label class="lab" for="targetOee">Target OEE</label><select id="targetOee"></select></span>
+      </div>
+    </div>
+    <p class="note" id="boardNote"></p>
+    <div class="table-wrap"><table id="boardTable" class="board-table"></table></div>
   </section>
 
   <div class="grid-2">
@@ -261,8 +346,15 @@
     </section>
   </div>
 
+  <section class="panel" aria-labelledby="relTitle">
+    <h2 id="relTitle">Reliability</h2>
+    <p class="note">Machine faults only. MTTR (mean time to repair) is the average length of one stop. MTBF (mean time between failures) is the machine's run time divided by the number of stops.</p>
+    <div class="table-wrap"><table id="relTable" class="rel-table"></table></div>
+  </section>
+
   <section class="panel" aria-labelledby="tableTitle">
-    <div class="panel-head"><h2 id="tableTitle">Shift results</h2></div>
+    <div class="panel-head"><h2 id="tableTitle">Shift results</h2>
+      <button class="icon-btn" id="csvBtn" type="button">Download CSV</button></div>
     <p class="note">One row per machine and shift. This table holds the same numbers as the charts.</p>
     <div class="table-wrap"><table id="shiftTable"></table></div>
   </section>

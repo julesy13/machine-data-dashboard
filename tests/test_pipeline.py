@@ -102,6 +102,71 @@ class PipelineTest(unittest.TestCase):
                     self.assertLessEqual(ratio, 1.0)
                 self.assertAlmostEqual(a * p * q, oee, places=9)
 
+    # -- Six big losses and hourly counts ----------------------------------
+
+    def test_loss_view_accounts_for_every_second_and_part(self) -> None:
+        rows = self.con.execute("""
+            SELECT o.machine_id, o.shift_id, o.planned_s - o.run_s, o.total_count - o.good_count,
+                   l.setup_s, l.breakdown_s, l.waiting_s, l.short_stop_s,
+                   l.startup_rejects, l.production_rejects
+            FROM v_oee_shift AS o
+            JOIN v_loss_shift AS l USING (shift_id, machine_id)
+        """).fetchall()
+        (n_oee,) = self.con.execute("SELECT COUNT(*) FROM v_oee_shift").fetchone()
+        self.assertEqual(len(rows), n_oee, "one loss row per machine and shift")
+        for (mid, sid, stop_s, rejects, setup, breakdown, waiting, short,
+             startup, production) in rows:
+            with self.subTest(machine=mid, shift=sid):
+                self.assertEqual(setup + breakdown + waiting + short, stop_s)
+                self.assertEqual(startup + production, rejects)
+                for v in (setup, breakdown, waiting, short, startup, production):
+                    self.assertGreaterEqual(v, 0)
+
+    def test_short_stops_are_under_five_minutes(self) -> None:
+        (bad,) = self.con.execute("""
+            SELECT COUNT(*) FROM v_loss_shift
+            WHERE short_stop_s >= 300 * short_stop_count AND short_stop_count > 0
+               OR breakdown_s  <  300 * breakdown_count
+        """).fetchone()
+        self.assertEqual(bad, 0)
+
+    def test_startup_rejects_need_a_changeover(self) -> None:
+        (bad,) = self.con.execute("""
+            SELECT COUNT(*) FROM v_loss_shift AS l
+            WHERE l.startup_rejects > 0
+              AND NOT EXISTS (SELECT 1 FROM state_event AS se
+                              WHERE se.machine_id = l.machine_id AND se.shift_id = l.shift_id
+                                AND se.reason_code = 'CHANGEOVER')
+        """).fetchone()
+        self.assertEqual(bad, 0)
+
+    def test_startup_parts_reject_more_often(self) -> None:
+        """Warm-up parts after a changeover are rejected far more often (simulated at 15%)."""
+        (startup, production, parts) = self.con.execute("""
+            SELECT SUM(startup_rejects), SUM(production_rejects), SUM(o.total_count)
+            FROM v_loss_shift JOIN v_oee_shift AS o USING (shift_id, machine_id)
+        """).fetchone()
+        (changeovers,) = self.con.execute(
+            "SELECT COUNT(*) FROM state_event WHERE reason_code = 'CHANGEOVER'").fetchone()
+        startup_rate = startup / (changeovers * 15)
+        production_rate = production / (parts - changeovers * 15)
+        self.assertGreater(startup_rate, 3 * production_rate)
+
+    def test_hourly_counts_add_up_to_shift_counts(self) -> None:
+        rows = self.con.execute("""
+            SELECT o.machine_id, o.shift_id, o.total_count, o.good_count,
+                   COALESCE(SUM(h.total_count), 0), COALESCE(SUM(h.good_count), 0),
+                   MIN(h.hour_index), MAX(h.hour_index)
+            FROM v_oee_shift AS o
+            LEFT JOIN v_count_hour AS h USING (shift_id, machine_id)
+            GROUP BY o.machine_id, o.shift_id
+        """).fetchall()
+        for mid, sid, total, good, h_total, h_good, lo, hi in rows:
+            with self.subTest(machine=mid, shift=sid):
+                self.assertEqual((h_total, h_good), (total, good))
+                self.assertGreaterEqual(lo, 0)
+                self.assertLessEqual(hi, 7, "8-hour shifts have hours 0 to 7")
+
     # -- The story in the sample data --------------------------------------
 
     def test_mill_spindle_fault_gets_worse(self) -> None:
