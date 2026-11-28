@@ -26,6 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 SQL_DIR = ROOT / "sql"
 DEFAULT_DB = ROOT / "data" / "factory.db"
 
+# Fixed so that a rebuild always gives the same data as docs/data.js.
+# Change it (or pass --end-date) to simulate a different period.
+DEFAULT_END_DATE = dt.date(2026, 11, 19)
+
 # ---------------------------------------------------------------------------
 # Plant configuration
 # ---------------------------------------------------------------------------
@@ -317,8 +321,8 @@ def build_database(db_path: Path, days: list[dt.date], seed: int) -> dict[str, i
 def main() -> None:
     ap = argparse.ArgumentParser(description="Simulate machine data into SQLite.")
     ap.add_argument("--days", type=int, default=10, help="number of production days (weekdays)")
-    ap.add_argument("--end-date", type=dt.date.fromisoformat, default=dt.date.today(),
-                    help="simulate the weekdays before this date (YYYY-MM-DD)")
+    ap.add_argument("--end-date", type=dt.date.fromisoformat, default=DEFAULT_END_DATE,
+                    help=f"simulate the weekdays before this date, YYYY-MM-DD (default {DEFAULT_END_DATE})")
     ap.add_argument("--seed", type=int, default=7, help="random seed (same seed = same data)")
     ap.add_argument("--db", type=Path, default=DEFAULT_DB, help="output SQLite file")
     args = ap.parse_args()

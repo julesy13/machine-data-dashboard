@@ -76,16 +76,21 @@ Rules the dashboard follows:
 
 Requires Python 3.10 or newer. No packages to install (standard library only).
 
-1. Generate the database:
-   ```
-   python simulator/simulate.py
-   ```
-   Options: `--days 10`, `--end-date 2026-11-19`, `--seed 7`. The same seed always gives the same data.
-2. Export the dashboard data:
-   ```
-   python export/export_data.py
-   ```
-3. Open `docs/index.html` in a browser.
+Build everything with one command:
+
+```
+python build.py
+```
+
+This runs three steps, and stops at the first one that fails:
+
+1. `simulator/simulate.py` makes `data/factory.db`. Options: `--days 10`, `--end-date 2026-11-19`, `--seed 7`. These are the defaults; `build.py` passes them on.
+2. `export/export_data.py` reads the views and writes `docs/data.js`.
+3. `tests/` checks the data: state events cover every shift with no gaps or overlaps, A × P × Q equals OEE, the MIL-02 spindle story is in the data, and the new `docs/data.js` is exactly the same as the committed file.
+
+Then open `docs/index.html` in a browser.
+
+The build is repeatable. The end date is fixed, and the data timestamp in `docs/data.js` is the end of the last shift, not the time of the build, so a rebuild with the default options gives no git diff. The checks always build with the default options. To publish a different period, change the defaults at the top of `simulator/simulate.py` (`DEFAULT_END_DATE`, for example), run `python build.py`, and commit the new `docs/data.js`. Options passed on the command line are for trying things out; the repeatability check fails for them. To run the checks alone, without touching `data/` or `docs/`, use `python build.py --check`.
 
 To look at the data with SQL, open `data/factory.db` in any SQLite tool (for example, DB Browser for SQLite) and query the views:
 
@@ -111,6 +116,7 @@ GROUP BY machine_id;
 
 ```
 machine-data-dashboard/
+├── build.py                  One-command build: simulate, export, check
 ├── simulator/simulate.py     Machine simulator
 ├── sql/schema.sql            Tables
 ├── sql/views.sql             OEE and downtime views
@@ -118,6 +124,7 @@ machine-data-dashboard/
 ├── docs/index.html           Dashboard page and styles
 ├── docs/app.js               Dashboard logic and SVG charts
 ├── docs/data.js              Exported data (generated)
+├── tests/test_pipeline.py    Data and repeatability checks
 └── data/factory.db           SQLite database (generated, not committed)
 ```
 

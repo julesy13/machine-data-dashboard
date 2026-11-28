@@ -13,7 +13,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import sqlite3
 from pathlib import Path
@@ -33,10 +32,16 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = ap.parse_args()
 
+    if not args.db.exists():
+        raise SystemExit(f"{args.db} not found. Run: python simulator/simulate.py")
     con = sqlite3.connect(args.db)
 
+    # End of the last shift in the data, not the wall clock, so the same
+    # database always exports to the same file (no diff on a rebuild).
+    (data_through,) = con.execute("SELECT substr(MAX(end_ts), 1, 16) FROM shift").fetchone()
+
     data = {
-        "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "generated": data_through,
         "plant": "Demo plant (simulated data)",
         "machines": [
             {"id": r[0], "name": r[1], "type": r[2], "idealCycleS": r[3]}
